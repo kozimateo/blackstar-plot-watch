@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Plot Watch</title>
+<link rel="stylesheet" href="/static/suite.css"><meta name="theme-color" content="#070709"><link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css">
+<style>
+  #map { height: 58vh; min-height: 320px; border: 1px solid var(--line); border-radius: 6px; }
+  .leaflet-tile-pane { filter: grayscale(1) invert(1) brightness(0.85) contrast(0.9); }
+  .leaflet-container { background: linear-gradient(#ffffff18 1px, transparent 1px),linear-gradient(90deg,#ffffff18 1px,transparent 1px),#091011; background-size:32px 32px; } .leaflet-control-attribution { background: rgba(0,0,0,.6) !important; color: var(--muted) !important; }
+  .leaflet-control-attribution a { color: var(--muted) !important; }
+  .bar { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0; } .bar input { flex: 1 1 200px; min-width: 0; }
+  .row-item { padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 14px; } .row-item:last-child { border: 0; }
+  .pics { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; } .pics figure { margin: 0; } .pics img { width: 150px; image-rendering: pixelated; border-radius: 0; }
+  .pics figcaption { font-size: 12px; color: var(--muted); }
+</style></head>
+<body>
+<header class="bs-head"><a href="https://github.com/kozimateo/blackstar">Black Star</a><span>Earth observation / 08</span></header>
+<main data-board="atlas"><div class="bs-code">Sentinel-2</div><h1>Plot Watch</h1>
+  <p class="muted">Draw a plot on the map. Run python scan.py to compare clear Sentinel-2 passes with the previous year. A change must appear twice before it is flagged.</p>
+  <form id="unlock"><input type="password" id="secret" placeholder="Local reviewer key" aria-label="Local reviewer key" required autocomplete="off"> <button>Unlock plots</button></form><div id="map"></div><output id="coords" class="bs-code"></output>
+  <div class="bar"><input id="nm" maxlength="200" placeholder="Name (e.g. my olive grove)"><button id="undo">Undo point</button><button id="clear">Clear</button><button class="primary" id="save">Watch this plot</button></div>
+  <p class="faint" style="font-size:12px">Tap the map to add corners (at least 3). Max 25 km². Use the key printed by run.py to access saved plots.</p>
+  <p id="err" class="v-dangerous"></p>
+  <h2>Your plots</h2><div class="card" id="list"><p class="muted">Loading…</p></div>
+</main>
+<footer>Satellite: Copernicus Sentinel-2 (ESA), via Earth Search (AWS Open Data). Map © OpenStreetMap contributors.</footer>
+<script src="/static/vendor/leaflet/leaflet.js"></script>
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const map = L.map("map").setView([38.0, 23.7], 9);
+const tiles=L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {maxZoom: 19, attribution: "© OpenStreetMap"}).addTo(map);
+function position(){const p=map.getCenter();document.getElementById("coords").textContent=p.lat.toFixed(5)+"°, "+p.lng.toFixed(5)+"°  /  Z"+map.getZoom()} map.on("moveend",position);position();
+const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#ececed";
+L.control.scale({imperial:false}).addTo(map);
+const note = L.control({position:'topright'});
+note.onAdd=()=>{const el=L.DomUtil.create('div');el.style.cssText='background:#0b0c0ddd;border-left:3px solid #ff7148;padding:6px 10px;color:#ddd;font:11px monospace';el.textContent="Loading tiles"; return el;};
+note.addTo(map);
+tiles.on("tileerror",()=>{note.getContainer().textContent="Tiles unavailable · grid only"});
+tiles.on("tileload",()=>{note.getContainer().textContent="OpenStreetMap"});
+let pts = [], poly = null, layers = L.layerGroup().addTo(map);
+function redraw() { if (poly) map.removeLayer(poly); poly = pts.length ? L.polygon(pts, {color: accent, weight: 2, fillOpacity: .15}).addTo(map) : null; }
+map.on("click", e => { pts.push([e.latlng.lat, e.latlng.lng]); redraw(); });
+$("#undo").onclick = () => { pts.pop(); redraw(); }; $("#clear").onclick = () => { pts = []; redraw(); };
+async function j(url, opt) { const r = await fetch(url, opt); const x = await r.json().catch(() => ({})); if (!r.ok) throw new Error(r.status === 401 ? "Reviewer login needed (Plot Watch is in beta)." : (x.detail || "Request failed")); return x; }
+$("#save").onclick = async () => {
+  $("#err").textContent = "";
+  if (pts.length < 3) { $("#err").textContent = "Add at least 3 corners."; return; }
+  const ring = pts.map(p => [p[1], p[0]]); ring.push(ring[0]);
+  try { await j("/api/plots", {method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify({name: $("#nm").value || null, geojson: {type: "Polygon", coordinates: [ring]}})}); pts = []; redraw(); load(); }
+  catch (e) { $("#err").textContent = e.message; }
+};
+const KIND = {built_up: "Cleared or built-up ground", burn: "Burnt area", vegetation_loss: "Vegetation loss"};
+async function load() {
+  try {
+    const ps = await j("/api/plots"); layers.clearLayers();
+    $("#list").innerHTML = ps.map(p => {
+      const label=document.createElement("span"); label.textContent=(p.name||"Plot "+p.id)+" · "+p.area_ha+" ha";
+      L.geoJSON(p.geojson, {style: {color: "#ff734b", weight: 2, fillOpacity: .18}}).bindTooltip(label,{permanent:true,direction:"top"}).addTo(layers);
+      return `<div class="row-item"><b>${esc(p.name || "Plot " + p.id)}</b> <span class="muted">${p.area_ha} ha · last pass ${esc(p.last_pass || "pending")}${p.pending ? " · change seen once, waiting for the next pass" : ""}</span>
+        ${p.alerts.map(a => `<div><span class="v-suspicious">${esc(KIND[a.kind] || a.kind)}</span> ${a.area_ha} ha, first seen ${esc(a.first_seen)}, confirmed ${esc(a.confirmed)}
+        <div class="pics"><figure><img src="/api/plots/alerts/${a.id}/before.png" alt="before"><figcaption>before (same season, last year)</figcaption></figure><figure><img src="/api/plots/alerts/${a.id}/after.png" alt="after"><figcaption>after</figcaption></figure></div></div>`).join("")}
+        <button data-del="${p.id}" style="margin-top:6px">Stop watching</button></div>`;
+    }).join("") || "<p class='muted'>No plots yet.</p>";
+    document.querySelectorAll("[data-del]").forEach(b => b.onclick = async () => { await j("/api/plots/" + b.dataset.del, {method: "DELETE"}); load(); });
+  } catch (e) { $("#list").innerHTML = `<p class="muted">${esc(e.message)}</p>`; }
+}
+document.querySelector("#unlock").onsubmit=async e=>{e.preventDefault();const k=document.querySelector("#secret");const r=await fetch("/unlock",{method:"POST",body:k.value});k.value="";if(r.ok){document.querySelector("#unlock").hidden=true;load()}else document.querySelector("#err").textContent="Check the key in your terminal."};
+load();
+</script>
+</body></html>
